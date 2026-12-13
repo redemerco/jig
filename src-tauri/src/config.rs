@@ -43,7 +43,7 @@ pub struct Project {
     pub bot: bool,
 }
 
-fn home() -> Result<PathBuf, String> {
+pub(crate) fn home() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "no encuentro tu carpeta home".to_string())
 }
 

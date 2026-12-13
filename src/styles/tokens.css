@@ -51,10 +51,9 @@
   --success: oklch(0.76 0.15 152);
   --warning: oklch(0.82 0.13 82);
 
-  /* Geist para UI, Geist Mono para código/rutas/números, JetBrains Mono para la terminal. */
+  /* Geist para UI, Geist Mono para código/rutas/números (la fuente de la terminal sale de terminal/theme.ts). */
   --font-ui: "Geist Variable", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "Geist Mono Variable", ui-monospace, Menlo, monospace;
-  --font-term: "JetBrains Mono Variable", ui-monospace, Menlo, monospace;
 
   --text-xs: 11px;
   --text-sm: 12px;

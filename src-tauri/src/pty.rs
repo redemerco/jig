@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, mpsc};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tauri::State;
@@ -171,30 +172,72 @@ fn login_shell(cwd: &Path, startup: Option<&str>, id: u32, bridge: bool) -> Comm
     cmd
 }
 
-/// Lee la PTY en un hilo propio (el reader es bloqueante) y reenvía cada chunk.
-fn pump_output(mut reader: Box<dyn Read + Send>, on_data: Channel<InvokeResponseBody>, id: u32) {
-    // ponytail: un send por read; juntar chunks (~4 ms) si xterm se atraganta con salidas enormes
-    let mut buf = [0u8; READ_BUFFER_BYTES];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                if let Err(e) = on_data.send(InvokeResponseBody::Raw(buf[..n].to_vec())) {
-                    eprintln!("[pty {id}] el frontend dejó de escuchar: {e}");
-                    break;
-                }
-            }
-            // En macOS, cuando el proceso termina, read devuelve EIO: es el fin normal.
-            Err(e) => {
-                eprintln!("[pty {id}] fin de lectura: {e}");
-                break;
-            }
+/// Tope de un mensaje al frontend: una salida enorme igual llega en varios, no en uno gigante.
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+/// Salida seguida = el envío anterior fue hace menos que esto (un `cat` grande, Claude redibujando).
+const FLOOD_GAP: Duration = Duration::from_millis(10);
+/// En una salida seguida se espera esto a que llegue más antes de mandar.
+const BATCH_WAIT: Duration = Duration::from_millis(4);
+
+/// Lee la PTY en un hilo propio (el reader es bloqueante) y reenvía la salida al frontend.
+fn pump_output(reader: Box<dyn Read + Send>, on_data: Channel<InvokeResponseBody>, id: u32) {
+    let rx = spawn_reader(reader, id);
+    forward_batches(&rx, |batch| match on_data.send(InvokeResponseBody::Raw(batch)) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("[pty {id}] el frontend dejó de escuchar: {e}");
+            false
         }
-    }
+    });
     claude_bridge::forget(id);
     // Chunk vacío = el proceso terminó; el frontend ofrece relanzar.
     if let Err(e) = on_data.send(InvokeResponseBody::Raw(Vec::new())) {
         eprintln!("[pty {id}] no pude avisar el fin: {e}");
+    }
+}
+
+/// Hilo lector: cada `read` de la PTY entra al canal; se cierra cuando el proceso termina.
+fn spawn_reader(mut reader: Box<dyn Read + Send>, id: u32) -> mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    thread::spawn(move || {
+        let mut buf = [0u8; READ_BUFFER_BYTES];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                // En macOS, cuando el proceso termina, read devuelve EIO: es el fin normal.
+                Err(e) => {
+                    eprintln!("[pty {id}] fin de lectura: {e}");
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+/// Cada envío cruza el IPC de Tauri (eval + fetch): una salida seguida se junta en pocos
+/// mensajes. Un eco de teclado llega aislado y sale al instante: tipear no suma latencia.
+/// Termina cuando el lector terminó y no queda nada, o cuando `send` devuelve false.
+fn forward_batches(rx: &mpsc::Receiver<Vec<u8>>, mut send: impl FnMut(Vec<u8>) -> bool) {
+    let mut last_send = Instant::now().checked_sub(FLOOD_GAP).unwrap_or_else(Instant::now);
+    while let Ok(mut batch) = rx.recv() {
+        let is_flood = last_send.elapsed() < FLOOD_GAP;
+        while batch.len() < MAX_BATCH_BYTES {
+            let more = if is_flood { rx.recv_timeout(BATCH_WAIT).ok() } else { rx.try_recv().ok() };
+            match more {
+                Some(more) => batch.extend_from_slice(&more),
+                None => break,
+            }
+        }
+        if !send(batch) {
+            break;
+        }
+        last_send = Instant::now();
     }
 }
 
@@ -295,6 +338,42 @@ pub fn pty_kill(state: State<'_, PtyState>, id: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_floods_are_batched_complete_and_in_order() {
+        let pair = native_pty_system().openpty(pty_size(80, 24)).unwrap();
+        let mut cmd = CommandBuilder::new("seq");
+        cmd.args(["1", "200000"]);
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+        // Cuenta los `read` de la PTY para compararlos con los envíos.
+        struct Counting(Box<dyn Read + Send>, std::sync::Arc<AtomicU32>);
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.0.read(buf)?;
+                if n > 0 {
+                    self.1.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(n)
+            }
+        }
+        let reads = std::sync::Arc::new(AtomicU32::new(0));
+        let rx = spawn_reader(Box::new(Counting(pair.master.try_clone_reader().unwrap(), reads.clone())), 0);
+        let mut out = Vec::new();
+        let mut sends = 0;
+        forward_batches(&rx, |batch| {
+            sends += 1;
+            out.extend_from_slice(&batch);
+            // Un envío por IPC no es gratis: ~0.2 ms.
+            std::thread::sleep(Duration::from_micros(200));
+            true
+        });
+        child.wait().unwrap();
+        let expected: String = (1..=200_000).map(|n| format!("{n}\r\n")).collect();
+        assert_eq!(String::from_utf8_lossy(&out), expected, "completa y en orden");
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(sends * 4 < reads, "se juntan: {sends} envíos para {reads} lecturas");
+    }
 
     #[test]
     fn foreground_process_is_visible_from_the_master() {

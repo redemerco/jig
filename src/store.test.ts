@@ -1,8 +1,8 @@
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { Config } from "./api";
 import { findRenames } from "./boot";
-import { migrateSession, useJig } from "./store";
+import { debouncedStorage, migrateSession, useJig } from "./store";
 
 describe("pestañas del editor", () => {
   beforeEach(() => useJig.setState({ tabs: {} }));
@@ -64,5 +64,36 @@ describe("renombres de proyectos", () => {
 
   it("sin config previa no hay renombres", () => {
     expect(findRenames(null, config([["api", "/p/api"]])).size).toBe(0);
+  });
+});
+
+describe("sesión guardada con pausa", () => {
+  it("junta cambios seguidos en una escritura y escribe lo pendiente al cerrar", async () => {
+    vi.useFakeTimers();
+    const saved = new Map<string, string>();
+    vi.stubGlobal("localStorage", {
+      getItem: (k: string) => saved.get(k) ?? null,
+      setItem: (k: string, v: string) => saved.set(k, v),
+      removeItem: (k: string) => saved.delete(k),
+    });
+    const win = new EventTarget();
+    vi.stubGlobal("window", win);
+    const writes = vi.spyOn(globalThis.localStorage, "setItem");
+    const storage = debouncedStorage<{ n: number }>();
+
+    void storage.setItem("s", { state: { n: 1 }, version: 2 });
+    void storage.setItem("s", { state: { n: 2 }, version: 2 });
+    expect(writes).not.toHaveBeenCalled();
+    expect(await storage.getItem("s")).toEqual({ state: { n: 2 }, version: 2 }); // lo pendiente, antes de escribir
+    vi.advanceTimersByTime(300);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(saved.get("s") ?? "")).toEqual({ state: { n: 2 }, version: 2 });
+
+    void storage.setItem("s", { state: { n: 3 }, version: 2 });
+    win.dispatchEvent(new Event("pagehide")); // cerrar la ventana no espera la pausa
+    expect(JSON.parse(saved.get("s") ?? "")).toEqual({ state: { n: 3 }, version: 2 });
+
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
   });
 });

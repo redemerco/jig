@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import { AnimatePresence, LayoutGroup } from "motion/react";
 
 import type { HarnessRun } from "../api";
+import { useNow } from "../lib/time";
 import { Stat, ViewShell } from "../views/ViewShell";
 import { LaunchCard } from "./LaunchCard";
 import { RunCard } from "./RunCard";
@@ -9,7 +10,6 @@ import { RunDetail } from "./RunDetail";
 import { REVIEW_STATUSES, useHarness } from "./store";
 import "./harness.css";
 
-const TICK_MS = 1000;
 const DAY_MS = 86_400_000;
 
 interface Column {
@@ -39,15 +39,6 @@ const COLUMNS: Column[] = [
     empty: "Las que ya revisaste.",
   },
 ];
-
-function useNow(): number {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), TICK_MS);
-    return () => clearInterval(timer);
-  }, []);
-  return now;
-}
 
 /** Tareas para agentes que trabajan solos, cada uno en su rama. */
 export function HarnessView() {

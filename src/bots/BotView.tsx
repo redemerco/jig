@@ -3,7 +3,7 @@ import { ArrowDownLeft, ArrowUpRight, MessageSquarePlus, PanelLeftOpen } from "l
 
 import { loadBot, type Project } from "../api";
 import { relativeTime } from "../lib/time";
-import { FROM_YOU, usePeers, type PeerRequest, type RequestStatus } from "../peers";
+import { usePeers, type PeerRequest, type RequestStatus } from "../peers";
 import { ProjectDot, RowDetail } from "../sidebar/ProjectRow";
 import { useJig, type BotTab } from "../store";
 import { EmptyState, IconButton } from "../ui/primitives";
@@ -132,7 +132,7 @@ function BotActivity({ bot }: { bot: Project }) {
   if (requests.length === 0) {
     return (
       <EmptyState icon={ArrowDownLeft} title="Sin pedidos todavía">
-        Pedile algo desde la pestaña Trabajo, o desde cualquier proyecto: «pedile a {bot.name} que…».
+        Pedile algo desde su terminal, o desde cualquier proyecto: «pedile a {bot.name} que…».
       </EmptyState>
     );
   }
@@ -147,7 +147,7 @@ function BotActivity({ bot }: { bot: Project }) {
             <Icon size={14} strokeWidth={2} className="bot-activity-dir" aria-hidden />
             <div className="bot-activity-text">
               <span className="bot-activity-who">
-                {r.isReply ? "Respuesta" : "Pedido"} {isIncoming ? "de" : "a"} {other === FROM_YOU ? "vos" : other}
+                {r.isReply ? "Respuesta" : "Pedido"} {isIncoming ? "de" : "a"} {other}
               </span>
               <p className="bot-activity-body">{r.body}</p>
             </div>
