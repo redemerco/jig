@@ -1,6 +1,6 @@
-import { isPermissionGranted, sendNotification } from "@tauri-apps/plugin-notification";
 
 import { ciRuns, errorText, type CiRun } from "./api";
+import { notify } from "./github";
 import { useGit } from "./gitStore";
 import { toast } from "./ui/toast";
 
@@ -26,14 +26,6 @@ export function isGitPush(command: string): boolean {
 export function verdict(runs: CiRun[]): { failed: CiRun[]; total: number } | null {
   if (runs.length === 0 || runs.some((r) => r.status !== "completed")) return null;
   return { failed: runs.filter((r) => FAILED.has(r.conclusion)), total: runs.length };
-}
-
-async function notify(title: string, body: string): Promise<void> {
-  try {
-    if (await isPermissionGranted()) sendNotification({ title, body });
-  } catch (e) {
-    console.warn("[ci] notificación", e);
-  }
 }
 
 /**

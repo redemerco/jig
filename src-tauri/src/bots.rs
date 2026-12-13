@@ -18,6 +18,7 @@ use std::sync::Mutex;
 
 use serde::Serialize;
 use serde_json::{Map, Value};
+use crate::config::home;
 
 const ROLE_FILE: &str = "CLAUDE.md";
 const SETTINGS_FILE: &str = ".claude/settings.json";
@@ -29,10 +30,6 @@ const MAX_LOGO_BYTES: u64 = 1_000_000;
 const MAX_TEXT_BYTES: u64 = 1_000_000;
 /// Archivos que definen a un bot. Lo demás (instalaciones como GStack o un `.venv`) no se copia.
 const BOT_FILES: [&str; 5] = [ROLE_FILE, SETTINGS_FILE, ".mcp.json", "logo.svg", "logo.png"];
-
-fn home() -> Result<PathBuf, String> {
-    dirs::home_dir().ok_or_else(|| "no encuentro tu carpeta home".to_string())
-}
 
 fn bots_root(home: &Path) -> PathBuf {
     home.join(".config/jig/bots")

@@ -1,5 +1,5 @@
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
+import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
 
 import type { Config } from "./api";
 import type { Accent, SidebarDensity, SidebarGlass } from "./appearance";
@@ -198,6 +198,48 @@ interface JigState {
   pushFsChanges: (paths: string[]) => void;
 }
 
+/** Pausa antes de guardar la sesión: los cambios seguidos (watcher, arrastres) se escriben una vez. */
+const SAVE_DEBOUNCE_MS = 300;
+
+/**
+ * localStorage con escritura diferida: cada `set` del store llamaba a JSON.stringify y a
+ * una escritura síncrona. Se guarda el último valor y se serializa una vez; al cerrar
+ * la ventana se escribe lo pendiente.
+ */
+export function debouncedStorage<S>(): PersistStorage<S> {
+  const pending = new Map<string, StorageValue<S>>();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const flush = () => {
+    clearTimeout(timer);
+    for (const [name, value] of pending) {
+      try {
+        localStorage.setItem(name, JSON.stringify(value));
+      } catch (e) {
+        console.warn("[store] no pude guardar la sesión:", e);
+      }
+    }
+    pending.clear();
+  };
+  if (typeof window !== "undefined") window.addEventListener("pagehide", flush);
+  return {
+    getItem: (name) => {
+      const saved = pending.get(name);
+      if (saved) return saved;
+      const text = localStorage.getItem(name);
+      return text ? (JSON.parse(text) as StorageValue<S>) : null;
+    },
+    setItem: (name, value) => {
+      pending.set(name, value);
+      clearTimeout(timer);
+      timer = setTimeout(flush, SAVE_DEBOUNCE_MS);
+    },
+    removeItem: (name) => {
+      pending.delete(name);
+      localStorage.removeItem(name);
+    },
+  };
+}
+
 export const useJig = create<JigState>()(
   persist(
     (set) => ({
@@ -253,7 +295,8 @@ export const useJig = create<JigState>()(
           const tree = s.splits[project];
           return tree ? { splits: { ...s.splits, [project]: setRatio(tree, path, ratio) } } : {};
         }),
-      setFocusedSplit: (project, id) => set((s) => ({ focusedSplit: { ...s.focusedSplit, [project]: id } })),
+      setFocusedSplit: (project, id) =>
+        set((s) => (s.focusedSplit[project] === id ? s : { focusedSplit: { ...s.focusedSplit, [project]: id } })),
       setSessionStartup: (project, startup) =>
         set((s) => ({
           sessionStartup: { ...s.sessionStartup, [project]: startup },
@@ -402,6 +445,7 @@ export const useJig = create<JigState>()(
     {
       name: "jig-session",
       version: 2,
+      storage: debouncedStorage(),
       // Sesión (criterio 6): pestaña activa, vista, archivos abiertos, carpetas y layout.
       partialize: (s) => ({
         activeProject: s.activeProject,

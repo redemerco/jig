@@ -14,12 +14,14 @@ vi.mock("./api", async (orig) => ({
 }));
 
 import { bindAgentPty, handleBridgeMsg, useAgent } from "./agent";
-import { askBot, handlePeerMsg, startPeers, usePeers } from "./peers";
+import { handlePeerMsg, startPeers, usePeers } from "./peers";
 import { useJig } from "./store";
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
 const peer = (pty: number, to: string, reply = false) =>
   ({ kind: "peer", pty, to, reply, body: "armá la pantalla", cwd: null }) as const;
+/** Pedido de Atlas (pty 1) con `jig-send`. */
+const ask = (to: string, body: string) => handlePeerMsg({ kind: "peer", pty: 1, to, reply: false, body, cwd: null });
 
 describe("pedidos entre agentes", () => {
   beforeEach(() => {
@@ -74,7 +76,7 @@ describe("pedidos entre agentes", () => {
     vi.useRealTimers();
   });
 
-  it("un pedido tuyo queda en la actividad: en cola → en curso → listo", async () => {
+  it("un pedido queda en la actividad: en cola → en curso → listo", async () => {
     vi.useFakeTimers();
     useJig.setState((s) => ({
       config: { groups: [], projects: [...(s.config?.projects ?? []), { name: "Scribe", path: "/b/Scribe", bot: true }] },
@@ -82,11 +84,11 @@ describe("pedidos entre agentes", () => {
     bindAgentPty(5, "Scribe");
     handleBridgeMsg({ kind: "event", pty: 5, event: "start", ts: 0, message: null });
     await vi.advanceTimersByTimeAsync(6000); // pasa SETTLE_MS de entregas anteriores
-    askBot("Scribe", "escribí el README", "Atlas");
+    ask("Scribe", "escribí el README");
     const last = () => usePeers.getState().log[usePeers.getState().log.length - 1];
-    expect(last()).toMatchObject({ from: "vos", to: "Scribe", status: "working" });
+    expect(last()).toMatchObject({ from: "Atlas", to: "Scribe", status: "working" });
     await vi.advanceTimersByTimeAsync(1600); // acceso a la carpeta de Atlas
-    expect(sent[sent.length - 1]?.text).toBe("(trabajá en la carpeta de Atlas: /p/atlas) escribí el README");
+    expect(sent[sent.length - 1]?.text).toBe("[pedido de Atlas] (carpeta de Atlas: /p/atlas) escribí el README");
     useAgent.getState().setStatus("Scribe", "working");
     handlePeerMsg({ kind: "event", pty: 5, event: "prompt", ts: 0, message: null }); // empezó el turno
     useAgent.getState().setStatus("Scribe", "attention"); // terminó el turno
@@ -104,7 +106,7 @@ describe("pedidos entre agentes", () => {
     bindAgentPty(6, "Quieto");
     handleBridgeMsg({ kind: "event", pty: 6, event: "start", ts: 0, message: null });
     await vi.advanceTimersByTimeAsync(6000);
-    askBot("Quieto", "hacé algo", null);
+    ask("Quieto", "hacé algo");
     const last = () => usePeers.getState().log[usePeers.getState().log.length - 1];
     expect(last().status).toBe("working");
     await vi.advanceTimersByTimeAsync(10_000);
@@ -135,7 +137,7 @@ describe("pedidos entre agentes", () => {
     bindAgentPty(8, "Largo");
     handleBridgeMsg({ kind: "event", pty: 8, event: "start", ts: 0, message: null });
     useAgent.getState().setStatus("Largo", "working");
-    askBot("Largo", "cuando puedas", null);
+    ask("Largo", "cuando puedas");
     const last = () => usePeers.getState().log[usePeers.getState().log.length - 1];
     await vi.advanceTimersByTimeAsync(11 * 60_000);
     expect(last().status).toBe("queued");
@@ -154,7 +156,7 @@ describe("pedidos entre agentes", () => {
     bindAgentPty(7, "Corte");
     handleBridgeMsg({ kind: "event", pty: 7, event: "start", ts: 0, message: null });
     await vi.advanceTimersByTimeAsync(6000);
-    askBot("Corte", "hacé algo largo", null);
+    ask("Corte", "hacé algo largo");
     const last = () => usePeers.getState().log[usePeers.getState().log.length - 1];
     expect(last().status).toBe("working");
     useJig.getState().restartClaude("Corte");

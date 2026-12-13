@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use crate::config::home;
 
 /// Lo que se comparte con `~/.claude`. Fuera de la lista (y por eso propio de
 /// cada cuenta): `.claude.json`, credenciales, caches y estado de sesión.
@@ -220,10 +221,6 @@ fn set_active(home: &Path, slug: Option<String>) -> Result<AccountsState, String
     let next = Store { active: slug, ..store };
     save(home, &next)?;
     Ok(state(home, &next, diverged))
-}
-
-fn home() -> Result<PathBuf, String> {
-    dirs::home_dir().ok_or_else(|| "no encuentro tu carpeta home".to_string())
 }
 
 #[tauri::command]

@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+
 /** "hace 3 minutos", "ayer"… en español. */
 const RELATIVE = new Intl.RelativeTimeFormat("es", { numeric: "auto" });
 const UNITS: Array<[Intl.RelativeTimeFormatUnit, number]> = [
@@ -27,4 +29,16 @@ export function parseInstant(value: string | null | undefined): number | null {
   }
   const ms = Date.parse(value);
   return Number.isNaN(ms) ? null : ms;
+}
+
+const TICK_MS = 1000;
+
+/** La hora actual, refrescada cada segundo (contadores de «hace cuánto»). */
+export function useNow(): number {
+  const [now, setNow] = useState(Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), TICK_MS);
+    return () => clearInterval(timer);
+  }, []);
+  return now;
 }

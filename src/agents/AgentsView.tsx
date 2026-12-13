@@ -18,7 +18,7 @@ import { isHooked, useAgent, type AgentStatus } from "../agent";
 import { useGit } from "../gitStore";
 import { describeActivity, elapsed, idleWorkLabel, shortReason, waitingLabel } from "../lib/activity";
 import { colorOf } from "../lib/colors";
-import { parseInstant, relativeTime } from "../lib/time";
+import { parseInstant, relativeTime, useNow } from "../lib/time";
 import { useJig } from "../store";
 import { AsciiSpinner } from "../ui/Ascii";
 import { DecryptText } from "../ui/DecryptText";
@@ -28,7 +28,6 @@ import "./agents.css";
 /** Las sesiones en segundo plano se miran seguido solo con esta vista abierta. */
 const BACKGROUND_POLL_MS = 10_000;
 /** El reloj de los turnos en curso. */
-const TICK_MS = 1000;
 const MAX_BACKGROUND = 40;
 const BG_STATE_LABEL: Record<string, string> = {
   running: "Trabajando",
@@ -39,15 +38,6 @@ const BG_STATE_LABEL: Record<string, string> = {
 };
 const plural = (n: number, one: string, many: string) =>
   `${n} ${n === 1 ? one : many}`;
-
-function useNow(): number {
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => {
-    const timer = setInterval(() => setNow(Date.now()), TICK_MS);
-    return () => clearInterval(timer);
-  }, []);
-  return now;
-}
 
 const STATE_LABEL: Record<AgentStatus, string> = {
   attention: "Te espera",

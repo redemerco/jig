@@ -49,6 +49,13 @@ const SHIFT_ENTER = "\x1b\r";
 const SCREEN_CHECK_MS = 250;
 /** Filas del fondo de la pantalla donde viven los diálogos de Claude. */
 const SCREEN_TAIL_ROWS = 24;
+/** Arrastrando un divisor el tamaño cambia en cada cuadro: a la PTY (y a Claude, que redibuja todo) le llega el final. */
+const RESIZE_DEBOUNCE_MS = 50;
+/** Contexto WebGL perdido (suspensión, reinicio de la GPU): se recrea, con tope para no entrar en bucle. */
+const WEBGL_RETRY_MS = 500;
+const MAX_WEBGL_RETRIES = 3;
+/** Un contexto que duró esto ya no cuenta como pérdida seguida: el tope vuelve a cero. */
+const WEBGL_STABLE_MS = 10_000;
 const EXIT_MESSAGE =
   "\r\n\x1b[38;2;180;161;252m●\x1b[0m \x1b[2mEl proceso terminó. Apretá Enter para relanzarlo.\x1b[0m\r\n";
 
@@ -96,6 +103,10 @@ export function TerminalPane({
   onExitRef.current = onExit;
   // Sube con cada Terminal nueva: el efecto de WebGL/foco se vuelve a aplicar.
   const [instance, setInstance] = useState(0);
+  // Sube al perder el contexto WebGL: el efecto de abajo vuelve a crear el addon.
+  const [glRetry, setGlRetry] = useState(0);
+  // Pérdidas seguidas (en una ref: resetearla no tiene que volver a crear el addon).
+  const glLosses = useRef(0);
   const [isSearching, setIsSearching] = useState(false);
   const [searchFocusSeq, setSearchFocusSeq] = useState(0);
 
@@ -269,18 +280,28 @@ export function TerminalPane({
       }
       if (ptyId !== null) invoke("pty_write", { id: ptyId, data }).catch(console.error);
     });
+    let resizeTimer: ReturnType<typeof setTimeout> | undefined;
     const resize = term.onResize(({ cols, rows }) => {
-      if (ptyId !== null) invoke("pty_resize", { id: ptyId, cols, rows }).catch(console.error);
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (ptyId !== null) invoke("pty_resize", { id: ptyId, cols, rows }).catch(console.error);
+      }, RESIZE_DEBOUNCE_MS);
     });
-    // Oculto mide 0×0: no re-medir ahí o la PTY recibe un tamaño basura.
+    // Oculto mide 0×0: no re-medir ahí o la PTY recibe un tamaño basura. Un re-medido por cuadro.
+    let fitFrame = 0;
     const observer = new ResizeObserver(() => {
-      if (host.clientWidth > 0 && host.clientHeight > 0 && term.element) fit.fit();
+      cancelAnimationFrame(fitFrame);
+      fitFrame = requestAnimationFrame(() => {
+        if (!disposed && host.clientWidth > 0 && host.clientHeight > 0 && term.element) fit.fit();
+      });
     });
     observer.observe(host);
 
     return () => {
       disposed = true;
       clearTimeout(screenTimer);
+      clearTimeout(resizeTimer);
+      cancelAnimationFrame(fitFrame);
       unregister();
       fileLinks.dispose();
       host.removeEventListener("paste", onPaste, true);
@@ -320,15 +341,34 @@ export function TerminalPane({
     fitRef.current?.fit();
     if (shouldAutoFocus) term.focus();
     let webgl: WebglAddon | null = null;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
+    const stableTimer = setTimeout(() => {
+      glLosses.current = 0;
+    }, WEBGL_STABLE_MS);
     try {
       webgl = new WebglAddon();
-      webgl.onContextLoss(() => webgl?.dispose());
+      // Sin esto el pane quedaría para siempre en el renderer DOM, mucho más lento al desplazar.
+      webgl.onContextLoss(() => {
+        webgl?.dispose();
+        webgl = null;
+        clearTimeout(stableTimer);
+        glLosses.current += 1;
+        if (glLosses.current > MAX_WEBGL_RETRIES) {
+          console.warn("[terminal] WebGL se perdió de nuevo, sigo con el renderer DOM");
+          return;
+        }
+        retryTimer = setTimeout(() => setGlRetry((n) => n + 1), WEBGL_RETRY_MS);
+      });
       term.loadAddon(webgl);
     } catch (e) {
       console.warn("[terminal] WebGL no disponible, uso el renderer DOM", e);
     }
-    return () => webgl?.dispose();
-  }, [isVisible, instance, shouldAutoFocus]);
+    return () => {
+      clearTimeout(retryTimer);
+      clearTimeout(stableTimer);
+      webgl?.dispose();
+    };
+  }, [isVisible, instance, shouldAutoFocus, glRetry]);
 
   return (
     <div className="terminal-frame">

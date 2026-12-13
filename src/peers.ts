@@ -7,7 +7,7 @@ import { sendRawToClaude } from "./terminal/registry";
 import { toast } from "./ui/toast";
 
 /**
- * Pedidos entre agentes (`jig-send`) y tuyos a un bot: cola por destino, entrega solo con
+ * Pedidos entre agentes (`jig-send`): cola por destino, entrega solo con
  * el destino libre (Claude vivo, sin diálogo, sin turno en curso) y un tope anti-bucle.
  * Un pedido entregado queda «en curso» hasta que su turno termina; si nunca empieza, se
  * corta o el destino nunca se libera, termina «falló» con un aviso: nada queda colgado.
@@ -26,8 +26,6 @@ const RETRY_MS = 3000;
 const QUEUE_WARN_MS = 10 * 60_000;
 /** Entregado pero Claude nunca empezó a trabajar en él (se pegó con un diálogo abierto, etc.). */
 const START_TIMEOUT_MS = 2 * 60_000;
-/** Quien pide desde la caja «Pedile algo» de un bot. */
-export const FROM_YOU = "vos";
 /** La actividad es de la sesión: se guardan los últimos. */
 const MAX_LOG = 200;
 
@@ -75,9 +73,8 @@ interface InFlight {
 
 let nextId = 1;
 const inFlight = new Map<string, InFlight>();
+/** Entregas recientes por destino: la última da el margen de arranque; las de la ventana, el tope. */
 const deliveredAt = new Map<string, number[]>();
-/** Entregas entre agentes (las tuyas no cuentan para el tope anti-bucle). */
-const peerDeliveredAt = new Map<string, number[]>();
 /** Destinos frenados por el tope: siguen así hasta que abrís ese agente. */
 const blocked = new Set<string>();
 /** Pedidos por los que ya se avisó que esperan mucho. */
@@ -124,8 +121,8 @@ function isFree(name: string): boolean {
 /** Pasar el tope frena al destino hasta que lo abras: un bucle no se reanuda solo. */
 function isOverLimit(name: string): boolean {
   if (blocked.has(name)) return true;
-  const recent = (peerDeliveredAt.get(name) ?? []).filter((t) => Date.now() - t < WINDOW_MS);
-  peerDeliveredAt.set(name, recent);
+  const recent = (deliveredAt.get(name) ?? []).filter((t) => Date.now() - t < WINDOW_MS);
+  deliveredAt.set(name, recent);
   if (recent.length < MAX_PER_WINDOW) return false;
   blocked.add(name);
   toast.error(
@@ -176,17 +173,8 @@ function enqueuePeer(msg: Extract<BridgeMsg, { kind: "peer" }>): void {
   });
 }
 
-/** Pedido tuyo a un bot (caja «Pedile algo»): misma cola, y acceso a la carpeta de `project`. */
-export function askBot(name: string, body: string, project: string | null): void {
-  enqueue(name, { from: FROM_YOU, isReply: false, body, workdir: project ?? undefined });
-  deliverPending();
-}
-
-/** Texto que recibe Claude. Un pedido tuyo va sin etiqueta: no hay a quién responderle con jig-send. */
+/** Texto que recibe Claude: quién lo pide (para responderle con jig-send) y en qué carpeta. */
 function messageFor(item: Pending, workdirPath: string | undefined): string {
-  if (item.from === FROM_YOU) {
-    return workdirPath ? `(trabajá en la carpeta de ${item.workdir}: ${workdirPath}) ${item.body}` : item.body;
-  }
   const tag = item.isReply ? "respuesta" : "pedido";
   const where = workdirPath ? ` (carpeta de ${item.workdir}: ${workdirPath})` : "";
   return `[${tag} de ${item.from}]${where} ${item.body}`;
@@ -196,7 +184,6 @@ async function deliver(name: string, item: Pending): Promise<void> {
   const target = projectNamed(name);
   const workdir = item.workdir ? projectNamed(item.workdir) : undefined;
   deliveredAt.set(name, [...(deliveredAt.get(name) ?? []), Date.now()]);
-  if (item.from !== FROM_YOU) peerDeliveredAt.set(name, [...(peerDeliveredAt.get(name) ?? []), Date.now()]);
   usePeers.setState((s) => ({
     queue: { ...s.queue, [name]: (s.queue[name] ?? []).filter((p) => p.id !== item.id) },
     servingFor: item.isReply ? s.servingFor : { ...s.servingFor, [name]: item.from },
@@ -259,21 +246,13 @@ function dropStale(): void {
   for (const id of ids) setStatus(id, "failed");
 }
 
-/** Primer pedido entregable: uno tuyo pasa aunque el destino esté frenado por el tope. */
-function nextDeliverable(name: string, list: Pending[]): Pending | undefined {
-  const hasPeerItems = list.some((p) => p.from !== FROM_YOU);
-  const isBlocked = hasPeerItems && isOverLimit(name);
-  return list.find((p) => p.from === FROM_YOU || !isBlocked);
-}
-
 /** Entrega lo que esté en cola a cada destino libre. */
 function deliverPending(): void {
   settleInFlight();
   dropStale();
   for (const [name, list] of Object.entries(usePeers.getState().queue)) {
     if (list.length === 0 || inFlight.has(name) || !isFree(name)) continue;
-    const item = nextDeliverable(name, list);
-    if (item) void deliver(name, item);
+    if (!isOverLimit(name)) void deliver(name, list[0]);
   }
   clearTimeout(retryTimer);
   const isPending = Object.values(usePeers.getState().queue).some((list) => list.length > 0) || inFlight.size > 0;
@@ -309,7 +288,7 @@ export function startPeers(): () => void {
     }
     // Abrir un destino frenado = lo viste: se reanudan sus pedidos.
     if (s.activeProject !== prev.activeProject && blocked.delete(s.activeProject ?? "")) {
-      peerDeliveredAt.delete(s.activeProject ?? "");
+      deliveredAt.delete(s.activeProject ?? "");
       deliverPending();
     }
   });
