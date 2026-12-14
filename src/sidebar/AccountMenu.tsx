@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { Check, Plus, Settings } from "lucide-react";
+import { Check, Plus, Settings, Square } from "lucide-react";
 
 import { addAccount, errorText, listAccounts, setActiveAccount, type AccountsState } from "../api";
 import { useAgent } from "../agent";
 import { useJig } from "../store";
+import { stopAllAgents } from "../terminal/herdr";
 import { Kbd } from "../ui/primitives";
 
 /** Cambio pendiente de confirmar (hay agentes trabajando). `slug: null` = Principal. */
@@ -21,6 +22,7 @@ export function AccountMenu({ onClose }: { onClose: () => void }) {
   const [error, setError] = useState<string | null>(null);
   const [newName, setNewName] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingSwitch | null>(null);
+  const [isConfirmingStop, setIsConfirmingStop] = useState(false);
   const openSettings = useJig((s) => s.openSettings);
   const restartAllClaude = useJig((s) => s.restartAllClaude);
   const workingCount = useAgent((s) => Object.values(s.status).filter((st) => st === "working").length);
@@ -137,6 +139,38 @@ export function AccountMenu({ onClose }: { onClose: () => void }) {
             Agregar
           </button>
         </form>
+      )}
+
+      {isConfirmingStop ? (
+        <div className="account-confirm" role="alert">
+          <p>
+            Corta todos los agentes, también los que siguen trabajando con Jig cerrado, y relanza cada Claude limpio.
+            Los splits se cierran.
+          </p>
+          <div className="account-actions">
+            <button type="button" className="btn btn-ghost is-small" onClick={() => setIsConfirmingStop(false)}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              className="btn btn-primary is-small"
+              onClick={() => {
+                setIsConfirmingStop(false);
+                void stopAllAgents();
+                onClose();
+              }}
+            >
+              Detener todos
+            </button>
+          </div>
+        </div>
+      ) : (
+        <button type="button" className="account-row" onClick={() => setIsConfirmingStop(true)}>
+          <span className="account-check">
+            <Square size={12} strokeWidth={2} aria-hidden />
+          </span>
+          Detener todos los agentes…
+        </button>
       )}
 
       {error && <p className="account-error">{error}</p>}

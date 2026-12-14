@@ -5,6 +5,7 @@ import type { Project } from "../api";
 import { useJig } from "../store";
 import { Splitter } from "../ui/primitives";
 import { Composer } from "./Composer";
+import { terminalKey } from "./keys";
 import { TerminalPane } from "./TerminalPane";
 import { layoutOf, leaf, leafIds, MAIN_PANE, sideAt, type Rect, type Side } from "./splitLayout";
 
@@ -138,6 +139,7 @@ export function SplitArea({ project, isActive }: SplitAreaProps) {
                   isVisible={isActive}
                   agentProject={name}
                   shouldAutoFocus
+                  terminalKey={terminalKey(project.path, MAIN_PANE)}
                 />
               ) : (
                 <TerminalPane
@@ -145,6 +147,7 @@ export function SplitArea({ project, isActive }: SplitAreaProps) {
                   isVisible={isActive}
                   onExit={() => closeSplit(name, id)}
                   shouldFocusOnOpen
+                  terminalKey={terminalKey(project.path, id)}
                 />
               )}
               {isMain && isActive && isComposerOpen && (

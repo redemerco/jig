@@ -20,6 +20,7 @@ mod fs;
 mod git;
 mod git_ops;
 mod harness;
+mod herdr;
 mod github;
 mod menu;
 mod profile;
@@ -96,6 +97,9 @@ pub fn run() {
             pty::pty_write,
             pty::pty_resize,
             pty::pty_kill,
+            herdr::herdr_stop_all,
+            claude_bridge::bridge_replay,
+            herdr::herdr_prune,
             pty::pty_foreground,
             git::git_status,
             git::git_head_file,

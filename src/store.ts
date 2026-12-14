@@ -131,7 +131,10 @@ interface JigState {
   runTask: (project: string, task: Omit<TaskPane, "id">) => void;
   closeTask: (project: string, id: string) => void;
   setActiveExtra: (project: string, id: string) => void;
-  /** Terminales split por proyecto (hoja `main` = Claude). No se persiste: las PTYs no sobreviven. */
+  /**
+   * Terminales split por proyecto (hoja `main` = Claude). Se guarda: con herdr cada split
+   * sigue vivo al cerrar Jig y al reabrir se vuelve a adjuntar (sin herdr, abre un shell nuevo).
+   */
   splits: Record<string, SplitNode>;
   /** Último panel split con foco: ahí parte ⌘D. */
   focusedSplit: Record<string, string>;
@@ -455,6 +458,8 @@ export const useJig = create<JigState>()(
         collapsedGroups: s.collapsedGroups,
         layout: s.layout,
         prefs: s.prefs,
+        splits: s.splits,
+        focusedSplit: s.focusedSplit,
       }),
       migrate: migrateSession,
       // Lo guardado se mezcla con los defaults: un campo nuevo nunca queda `undefined`.

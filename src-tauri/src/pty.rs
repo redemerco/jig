@@ -2,6 +2,7 @@
 //! `Channel<InvokeResponseBody>` y llega a JS como `ArrayBuffer`.
 
 use crate::claude_bridge;
+use crate::herdr;
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,11 @@ use tauri::State;
 use tauri::ipc::{Channel, InvokeResponseBody};
 
 const READ_BUFFER_BYTES: usize = 8192;
-const FALLBACK_SHELL: &str = "/bin/zsh";
+pub(crate) const FALLBACK_SHELL: &str = "/bin/zsh";
+
+/// Al abrir Jig, todos los proyectos piden su terminal a la vez: de a uno, así no se levantan
+/// varios servidores de herdr ni dos pedidos del mismo key crean dos paneles.
+static HERDR_LOCK: Mutex<()> = Mutex::new(());
 
 struct PtySession {
     master: Box<dyn MasterPty + Send>,
@@ -23,6 +28,24 @@ struct PtySession {
     /// llena): lo hace un hilo propio. Soltar el Sender termina ese hilo.
     input: mpsc::Sender<Vec<u8>>,
     child: Box<dyn Child + Send + Sync>,
+    /// Panel de herdr que muestra esta PTY (el proceso vive allá; acá corre el `attach`).
+    herdr_pane: Option<HerdrPane>,
+}
+
+struct HerdrPane {
+    bin: PathBuf,
+    pane: String,
+    /// `JIG_PTY` estable del panel.
+    agent_id: u32,
+}
+
+/// `id` = la PTY de esta ejecución (escribir, redimensionar, matar). `agent_id` = el
+/// `JIG_PTY` que usan los hooks y jig-send: igual a `id`, salvo en herdr (estable).
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpawnedPty {
+    id: u32,
+    agent_id: u32,
 }
 
 fn spawn_writer(mut writer: Box<dyn Write + Send>, id: u32) -> mpsc::Sender<Vec<u8>> {
@@ -139,13 +162,18 @@ fn with_bridge(command: &str) -> String {
 /// interactivo (`-l -i`) carga .zprofile/.zshrc, y ahí vive `~/.local/bin`.
 /// El comando de arranque va por `-c` (escribirlo en la TTY lo mostraba dos veces);
 /// cuando termina, `exec` deja un shell normal en su lugar, como en Warp.
+/// El comando de arranque tal como se corre: `--continue` si corresponde y el puente.
+fn startup_command(command: &str, cwd: &Path, bridge: bool) -> String {
+    let command = resolve_startup(command, cwd);
+    if bridge { with_bridge(&command) } else { command }
+}
+
 fn login_shell(cwd: &Path, startup: Option<&str>, id: u32, bridge: bool) -> CommandBuilder {
     let shell = std::env::var("SHELL").unwrap_or_else(|_| FALLBACK_SHELL.to_string());
     let mut cmd = CommandBuilder::new(&shell);
     cmd.args(["-l", "-i"]);
     if let Some(command) = startup {
-        let command = resolve_startup(command, cwd);
-        let command = if bridge { with_bridge(&command) } else { command };
+        let command = startup_command(command, cwd, bridge);
         // Salto de línea, no `;`: un comando que termina en `&` o trae un `# comentario`
         // rompería o se comería el `exec`. `$SHELL` evita citar la ruta del shell.
         cmd.args([
@@ -166,6 +194,43 @@ fn login_shell(cwd: &Path, startup: Option<&str>, id: u32, bridge: bool) -> Comm
         None => cmd.env_remove("CLAUDE_CONFIG_DIR"),
     }
     cmd.env("SHELL", &shell);
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd
+}
+
+/// Panel de herdr para la terminal `key`: el que ya vive (Jig se había cerrado) o uno nuevo
+/// con el entorno de Jig y el comando de arranque. Bloquea (varios comandos de herdr).
+fn herdr_pane_for(bin: &Path, key: &str, cwd: &Path, startup: Option<&str>, bridge: bool) -> Result<HerdrPane, String> {
+    let _lock = HERDR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    herdr::ensure_server(bin)?;
+    let agent_id = herdr::stable_id(key);
+    let pane = match herdr::find_pane(bin, key)? {
+        // Se vuelve a marcar: corrige paneles creados con la marca vieja (`idle`).
+        Some(pane) => {
+            herdr::mark_attachable(bin, &pane)?;
+            pane
+        }
+        None => {
+            let mut env = vec![("JIG_PTY".to_string(), agent_id.to_string()), ("COLORTERM".to_string(), "truecolor".to_string())];
+            if let Some(dir) = claude_bridge::herdr_run_dir() {
+                env.push(("JIG_BRIDGE_DIR".to_string(), dir.to_string_lossy().into_owned()));
+            }
+            // Principal = sin variable: el servidor arranca sin ella, así que alcanza con no pasarla.
+            if let Some(dir) = crate::accounts::active_config_dir() {
+                env.push(("CLAUDE_CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned()));
+            }
+            let command = startup.map(|c| startup_command(c, cwd, bridge));
+            herdr::create_pane(bin, key, cwd, &env, command.as_deref())?
+        }
+    };
+    Ok(HerdrPane { bin: bin.to_path_buf(), pane, agent_id })
+}
+
+fn attach_command(herdr: &HerdrPane, cwd: &Path) -> CommandBuilder {
+    let mut cmd = CommandBuilder::new(&herdr.bin);
+    cmd.args(herdr::attach_args(&herdr.pane));
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
@@ -241,6 +306,8 @@ fn forward_batches(rx: &mpsc::Receiver<Vec<u8>>, mut send: impl FnMut(Vec<u8>) -
     }
 }
 
+// Comando de Tauri: cada argumento es un campo de `invoke`, no hay struct que agrupar.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn pty_spawn(
     state: State<'_, PtyState>,
@@ -250,8 +317,10 @@ pub async fn pty_spawn(
     startup: Option<String>,
     // Ajustes → Claude: con el puente apagado, claude arranca sin `--settings`.
     bridge: Option<bool>,
+    // Terminal con identidad estable (`Atlas/main`, `Atlas/split-3`): con herdr, sobrevive a Jig.
+    key: Option<String>,
     on_data: Channel<InvokeResponseBody>,
-) -> Result<u32, String> {
+) -> Result<SpawnedPty, String> {
     let cwd = Path::new(&cwd);
     if !cwd.is_dir() {
         return Err(format!("la carpeta no existe: {}", cwd.display()));
@@ -263,15 +332,32 @@ pub async fn pty_spawn(
         eprintln!("[jig] confianza del bot en {}: {e}", cwd.display());
     }
 
+    let bridge = bridge.unwrap_or(true);
+    let herdr_pane = match (key, herdr::binary()) {
+        (Some(key), Some(bin)) => {
+            let (cwd, startup) = (cwd.to_path_buf(), startup.clone());
+            match crate::git::blocking(move || herdr_pane_for(&bin, &key, &cwd, startup.as_deref(), bridge)).await {
+                Ok(pane) => Some(pane),
+                // herdr falló: la terminal igual abre, como siempre (sin sobrevivir a Jig).
+                Err(e) => {
+                    eprintln!("[pty] herdr no disponible, uso la PTY directa: {e}");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+
     let pair = native_pty_system()
         .openpty(pty_size(cols, rows))
         .map_err(to_err)?;
     // El id se reserva antes de lanzar: va en JIG_PTY.
     let id = state.next_id.fetch_add(1, Ordering::Relaxed);
-    let child = pair
-        .slave
-        .spawn_command(login_shell(cwd, startup.as_deref(), id, bridge.unwrap_or(true)))
-        .map_err(to_err)?;
+    let command = match &herdr_pane {
+        Some(herdr) => attach_command(herdr, cwd),
+        None => login_shell(cwd, startup.as_deref(), id, bridge),
+    };
+    let child = pair.slave.spawn_command(command).map_err(to_err)?;
     // El hijo tiene su copia del slave; soltar la nuestra hace que read() termine cuando el hijo sale.
     drop(pair.slave);
 
@@ -280,13 +366,15 @@ pub async fn pty_spawn(
 
     thread::spawn(move || pump_output(reader, on_data, id));
 
+    let agent_id = herdr_pane.as_ref().map_or(id, |h| h.agent_id);
     let session = PtySession {
         master: pair.master,
         input: spawn_writer(writer, id),
         child,
+        herdr_pane,
     };
     state.sessions.lock().map_err(to_err)?.insert(id, session);
-    Ok(id)
+    Ok(SpawnedPty { id, agent_id })
 }
 
 /// No bloquea: encola para el hilo escritor de la sesión.
@@ -301,10 +389,16 @@ pub fn pty_write(state: State<'_, PtyState>, id: u32, data: String) -> Result<()
 /// para no mandarle un mensaje "para Claude" al shell cuando Claude ya salió.
 #[tauri::command]
 pub async fn pty_foreground(state: State<'_, PtyState>, id: u32) -> Result<Option<String>, String> {
-    let pid = {
+    let (pid, herdr) = {
         let sessions = state.sessions.lock().map_err(to_err)?;
-        sessions.get(&id).and_then(|s| s.master.process_group_leader())
+        let session = sessions.get(&id);
+        let herdr = session.and_then(|s| s.herdr_pane.as_ref()).map(|h| (h.bin.clone(), h.pane.clone()));
+        (session.and_then(|s| s.master.process_group_leader()), herdr)
     };
+    // En herdr la PTY corre el `attach`: lo que importa es qué corre en el panel.
+    if let Some((bin, pane)) = herdr {
+        return crate::git::blocking(move || herdr::foreground(&bin, &pane)).await;
+    }
     let Some(pid) = pid else { return Ok(None) };
     let out = std::process::Command::new("/bin/ps")
         .args(["-o", "comm=", "-p", &pid.to_string()])
@@ -325,11 +419,22 @@ pub fn pty_resize(state: State<'_, PtyState>, id: u32, cols: u16, rows: u16) -> 
 }
 
 #[tauri::command]
-pub fn pty_kill(state: State<'_, PtyState>, id: u32) -> Result<(), String> {
+pub async fn pty_kill(state: State<'_, PtyState>, id: u32, keep_pane: Option<bool>) -> Result<(), String> {
     let removed = state.sessions.lock().map_err(to_err)?.remove(&id);
     // Fuera del hilo principal: esperar a que el proceso muera no congela la UI.
     // Si ya estaba cerrada, matar dos veces no es un error.
-    if let Some(session) = removed {
+    // Desmontar la terminal (reiniciar, cerrar el split, quitar el proyecto) la cierra de
+    // verdad: también el panel de herdr. Cerrar Jig no pasa por acá (kill_all solo suelta).
+    // `keep_pane`: solo se suelta el attach (otra terminal ya se adjuntó al mismo panel).
+    if let Some(mut session) = removed {
+        // Antes de volver: el front espera este kill para pedir otro panel con el mismo key.
+        if let Some(h) = session.herdr_pane.take().filter(|_| keep_pane != Some(true)) {
+            let pane = h.pane.clone();
+            if let Err(e) = crate::git::blocking(move || herdr::close_pane(&h.bin, &h.pane)).await {
+                eprintln!("[pty {id}] no pude cerrar el panel de herdr {pane}: {e}");
+            }
+            claude_bridge::forget_herdr(h.agent_id);
+        }
         thread::spawn(move || kill_session(id, session));
     }
     Ok(())
@@ -369,8 +474,10 @@ mod tests {
             true
         });
         child.wait().unwrap();
-        let expected: String = (1..=200_000).map(|n| format!("{n}\r\n")).collect();
-        assert_eq!(String::from_utf8_lossy(&out), expected, "completa y en orden");
+        // Sin los `\r`: con la cola de la tty llena, macOS a veces repite el `\r` del `\r\n`
+        // (`516\r\r\n`). Es del kernel, no de los lotes, y en pantalla no cambia nada.
+        let expected: String = (1..=200_000).map(|n| format!("{n}\n")).collect();
+        assert_eq!(String::from_utf8_lossy(&out).replace('\r', ""), expected, "completa y en orden");
         let reads = reads.load(Ordering::Relaxed);
         assert!(sends * 4 < reads, "se juntan: {sends} envíos para {reads} lecturas");
     }

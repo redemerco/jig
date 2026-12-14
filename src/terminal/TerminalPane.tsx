@@ -11,6 +11,7 @@ import "@xterm/xterm/css/xterm.css";
 
 import {
   bindAgentPty,
+  handleBridgeMsg,
   reportActivity,
   reportInput,
   reportScreen,
@@ -18,6 +19,7 @@ import {
   snapshotBeforeTurn,
   unbindAgentPty,
 } from "../agent";
+import { bridgeReplay } from "../api";
 import { useJig, type Prefs } from "../store";
 import { fileLinkProvider } from "./fileLinks";
 import { mentionText, registerMainTerminal, sanitizeForPaste } from "./registry";
@@ -25,6 +27,7 @@ import { ACCENT_HUE } from "../appearance";
 import { TERMINAL_FONTS, terminalTheme } from "./theme";
 import { TerminalSearch } from "./TerminalSearch";
 import { macEditSequence } from "./macKeys";
+import { keepMouseForSelection } from "./mouseOverride";
 import { detectWaiting } from "./waitingPrompt";
 
 interface TerminalPaneProps {
@@ -41,6 +44,24 @@ interface TerminalPaneProps {
   onExit?: () => void;
   /** Toma el foco una vez, al abrirse (un split recién creado). */
   shouldFocusOnOpen?: boolean;
+  /**
+   * Identidad estable (`Atlas/main`, `Atlas/split:…`): con herdr instalado, el proceso vive
+   * en herdr y sobrevive a cerrar Jig; al reabrir, la terminal se vuelve a adjuntar a él.
+   */
+  terminalKey?: string;
+}
+
+/**
+ * Cierres de panel en curso por key: reiniciar Claude desmonta y monta la terminal en el mismo
+ * render, y el `pty_spawn` nuevo tiene que esperar a que el panel viejo de herdr ya no esté
+ * (si no, se adjuntaría a él justo antes de que se cierre).
+ */
+const closingPanes = new Map<string, Promise<unknown>>();
+
+/** Lo que devuelve `pty_spawn`: `agentId` es el `JIG_PTY` de los hooks (estable en herdr). */
+interface SpawnedPty {
+  id: number;
+  agentId: number;
 }
 
 /** Lo que Claude Code entiende como salto de línea (ver `/terminal-setup`). */
@@ -71,6 +92,8 @@ function formatOptions(prefs: Prefs) {
     theme: terminalTheme(prefs.terminalTheme, ACCENT_HUE[prefs.accent] ?? ACCENT_HUE.violet),
     // Con teclados en español (Option+2 = @), Option tiene que escribir caracteres.
     macOptionIsMeta: prefs.optionIsMeta,
+    // En herdr (y vim, htop…) el mouse va a la app: ⌥ + arrastre selecciona igual.
+    macOptionClickForcesSelection: true,
   };
 }
 
@@ -88,6 +111,7 @@ export function TerminalPane({
   shouldAutoFocus = false,
   onExit,
   shouldFocusOnOpen = false,
+  terminalKey,
 }: TerminalPaneProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -175,6 +199,10 @@ export function TerminalPane({
         });
     };
     host.addEventListener("paste", onPaste, true);
+    // herdr pide el mouse: sin esto, arrastrar no selecciona texto.
+    const mouse = keepMouseForSelection(term, (data) => {
+      if (ptyId !== null) invoke("pty_write", { id: ptyId, data }).catch(console.error);
+    });
     termRef.current = term;
     fitRef.current = fit;
     searchRef.current = search;
@@ -198,6 +226,8 @@ export function TerminalPane({
     };
 
     let ptyId: number | null = null;
+    // Id con el que llegan los hooks y jig-send de esta terminal (en herdr, distinto de ptyId).
+    let agentPtyId: number | null = null;
     let hasExited = false;
     let disposed = false;
     let unregister = () => {};
@@ -218,9 +248,10 @@ export function TerminalPane({
         // sesión en el backend y nadie más le puede escribir.
         const dead = ptyId;
         if (dead !== null) {
-          unbindAgentPty(dead);
+          if (agentPtyId !== null) unbindAgentPty(agentPtyId);
           invoke("pty_kill", { id: dead }).catch(console.error);
         }
+        agentPtyId = null;
         unregister();
         unregister = () => {};
         if (agentRef.current) resetAgent(agentRef.current);
@@ -229,25 +260,38 @@ export function TerminalPane({
         if (onExitRef.current) return onExitRef.current();
         term.write(EXIT_MESSAGE);
       };
-      invoke<number>("pty_spawn", {
-        cwd,
-        cols: term.cols,
-        rows: term.rows,
-        startup,
-        bridge: useJig.getState().prefs.claudeBridge,
-        onData,
-      })
-        .then((id) => {
-          // StrictMode desmonta antes de que llegue el id: matamos la PTY huérfana.
+      const closing = (terminalKey && closingPanes.get(terminalKey)) || Promise.resolve();
+      closing
+        .then(() =>
+          invoke<SpawnedPty>("pty_spawn", {
+            cwd,
+            cols: term.cols,
+            rows: term.rows,
+            startup,
+            bridge: useJig.getState().prefs.claudeBridge,
+            key: terminalKey,
+            onData,
+          }),
+        )
+        .then(({ id, agentId }) => {
+          // StrictMode desmonta antes de que llegue el id: matamos la PTY huérfana. Solo el
+          // attach: el montaje que siguió ya puede estar adjunto al mismo panel de herdr.
           if (disposed) {
-            invoke("pty_kill", { id }).catch(console.error);
+            invoke("pty_kill", { id, keepPane: true }).catch(console.error);
             return;
           }
           ptyId = id;
+          agentPtyId = agentId;
           // Un fit que pasó mientras esperábamos el id se perdió (ptyId era null).
           invoke("pty_resize", { id, cols: term.cols, rows: term.rows }).catch(console.error);
           if (agentRef.current) {
-            bindAgentPty(id, agentRef.current);
+            bindAgentPty(agentId, agentRef.current);
+            // En herdr el agente pudo seguir solo con Jig cerrado: su último estado ya está escrito.
+            if (agentId !== id) {
+              bridgeReplay(agentId)
+                .then((msgs) => msgs.forEach(handleBridgeMsg))
+                .catch(console.error);
+            }
             unregister();
             // Por carpeta, no por nombre: renombrar el proyecto no la desconecta.
             unregister = registerMainTerminal(
@@ -305,12 +349,17 @@ export function TerminalPane({
       unregister();
       fileLinks.dispose();
       host.removeEventListener("paste", onPaste, true);
+      mouse.dispose();
       observer.disconnect();
       input.dispose();
       resize.dispose();
       if (ptyId !== null) {
-        unbindAgentPty(ptyId);
-        invoke("pty_kill", { id: ptyId }).catch(console.error);
+        if (agentPtyId !== null) unbindAgentPty(agentPtyId);
+        const kill = invoke("pty_kill", { id: ptyId }).catch(console.error);
+        if (terminalKey) {
+          closingPanes.set(terminalKey, kill);
+          void kill.then(() => closingPanes.get(terminalKey) === kill && closingPanes.delete(terminalKey));
+        }
       }
       if (agentRef.current) resetAgent(agentRef.current);
       term.dispose();
@@ -318,7 +367,7 @@ export function TerminalPane({
       fitRef.current = null;
       searchRef.current = null;
     };
-  }, [cwd, startup]);
+  }, [cwd, startup, terminalKey]);
 
   // Formato en vivo: fuente, tamaño, interlineado, cursor y colores.
   useEffect(() => {
