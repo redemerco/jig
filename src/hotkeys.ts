@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { acknowledge, handleBridgeMsg, syncDockBadge, watchFocusLoss } from "./agent";
 import { claudeBridgeStart, errorText } from "./api";
 import { startBots } from "./bots/start";
+import { startHerdrPrune } from "./terminal/herdr";
 import { handlePeerMsg, startPeers } from "./peers";
 import { startPortsWatcher, useTunnels } from "./ports";
 import { startHarnessWatch } from "./harness/store";
@@ -135,6 +136,8 @@ export function useGlobalHotkeys(): void {
   useEffect(startPeers, []);
   // Bots siempre prendidos, listos para recibir pedidos.
   useEffect(startBots, []);
+  // Terminales que quedaron vivas en herdr y ya no se muestran: se cierran.
+  useEffect(startHerdrPrune, []);
   useEffect(
     () =>
       startPrWatcher(() =>

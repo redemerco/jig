@@ -364,7 +364,7 @@ export function installMockBackend(): void {
             900,
           );
         }
-        return id;
+        return { id, agentId: id };
       }
       case "watch_start": {
         const channel = args.onChange as Channel<string[]>;
@@ -686,8 +686,12 @@ export function installMockBackend(): void {
         return `${ROOT}/nuevo-proyecto`;
       case "installed_browsers":
         return ["Dia", "Google Chrome", "Safari"];
+      case "herdr_prune":
+        return 0;
+      case "bridge_replay":
+        return [];
       default:
-        // pty_write, pty_resize, pty_kill, watch_start, log_frontend, opener, notify: sin efecto.
+        // pty_write, pty_resize, pty_kill, herdr_stop_all, watch_start, log_frontend, opener, notify: sin efecto.
         return null;
     }
   });

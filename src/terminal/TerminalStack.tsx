@@ -5,6 +5,7 @@ import type { Project } from "../api";
 import { useJig } from "../store";
 import { IconButton, Splitter } from "../ui/primitives";
 import { ClaudeBar } from "./ClaudeBar";
+import { configExtraId, terminalKey } from "./keys";
 import { SplitArea } from "./SplitArea";
 import { TerminalPane } from "./TerminalPane";
 import { terminalBackground } from "./theme";
@@ -34,7 +35,7 @@ function ProjectTerminals({ project, isActive }: ProjectTerminalsProps) {
   const extras: ExtraPane[] = useMemo(
     () => [
       ...(project.extra_panes ?? []).map((command, i) => ({
-        id: `cfg:${i}:${command}`,
+        id: configExtraId(i, command),
         label: command,
         command,
         cwd: project.path,
@@ -130,6 +131,8 @@ function ProjectTerminals({ project, isActive }: ProjectTerminalsProps) {
                   cwd={pane.cwd}
                   startup={pane.command}
                   isVisible={isActive && isExtraOpen && pane.id === activeId}
+                  // Las de la config sobreviven a Jig (servidores de desarrollo); las tareas no.
+                  terminalKey={pane.isClosable ? undefined : terminalKey(project.path, pane.id)}
                 />
               </div>
             ))}

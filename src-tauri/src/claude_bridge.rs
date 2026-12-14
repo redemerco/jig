@@ -147,6 +147,17 @@ pub fn run_dir() -> Option<PathBuf> {
     bridge_dir().map(|d| d.join("run").join(std::process::id().to_string()))
 }
 
+/// Carpeta fija de las terminales que viven en herdr: sobreviven a Jig, así que no pueden
+/// escribir en la de esta instancia (se borra cuando Jig muere). No es un pid: no se limpia.
+pub fn herdr_run_dir() -> Option<PathBuf> {
+    bridge_dir().map(|d| d.join("run").join("herdr"))
+}
+
+/// Carpetas que Jig vigila: la de esta instancia y la de herdr.
+fn run_dirs() -> Vec<PathBuf> {
+    [run_dir(), herdr_run_dir()].into_iter().flatten().collect()
+}
+
 fn is_alive(pid: u32) -> bool {
     std::process::Command::new("/bin/kill")
         .args(["-0", &pid.to_string()])
@@ -219,6 +230,7 @@ fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
 /// Escribe scripts y settings, prepara la carpeta de esta instancia y borra las
 /// de instancias que ya no existen.
 pub fn install(dir: &Path) -> std::io::Result<()> {
+    install_at(dir, &dir.join("run").join("herdr"))?;
     install_at(dir, &dir.join("run").join(std::process::id().to_string()))
 }
 
@@ -269,13 +281,24 @@ pub fn inject_settings(command: &str, settings: &Path) -> String {
 /// Se llama cuando una terminal muere: su estado ya no vale.
 pub fn forget(pty: u32) {
     if let Some(dir) = run_dir() {
-        let _ = fs::remove_file(dir.join("events").join(format!("{pty}.json")));
-        let _ = fs::remove_file(dir.join("status").join(format!("{pty}.json")));
-        let _ = fs::remove_file(dir.join("tool").join(format!("{pty}.json")));
-        for entry in fs::read_dir(dir.join("sub")).into_iter().flatten().flatten() {
-            if entry.file_name().to_string_lossy().starts_with(&format!("{pty}-")) {
-                let _ = fs::remove_file(entry.path());
-            }
+        forget_in(&dir, pty);
+    }
+}
+
+/// Una terminal de herdr se cerró de verdad: su último estado no tiene que quedar dando vueltas.
+pub fn forget_herdr(pty: u32) {
+    if let Some(dir) = herdr_run_dir() {
+        forget_in(&dir, pty);
+    }
+}
+
+fn forget_in(dir: &Path, pty: u32) {
+    let _ = fs::remove_file(dir.join("events").join(format!("{pty}.json")));
+    let _ = fs::remove_file(dir.join("status").join(format!("{pty}.json")));
+    let _ = fs::remove_file(dir.join("tool").join(format!("{pty}.json")));
+    for entry in fs::read_dir(dir.join("sub")).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&format!("{pty}-")) {
+            let _ = fs::remove_file(entry.path());
         }
     }
 }
@@ -463,7 +486,6 @@ pub fn read_msg(path: &Path) -> Option<BridgeMsg> {
 /// Quiénes pueden recibir pedidos (`jig-send` valida contra esto): `nombre<TAB>carpeta`.
 #[tauri::command]
 pub fn bridge_roster(entries: Vec<(String, String)>) -> Result<(), String> {
-    let dir = run_dir().ok_or("sin home")?;
     // Una línea por destino, sin caracteres de control (`--list` la imprime en la terminal).
     let clean = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
     let mut seen = std::collections::HashSet::new();
@@ -472,7 +494,32 @@ pub fn bridge_roster(entries: Vec<(String, String)>) -> Result<(), String> {
         .filter(|(name, path)| clean(name) && clean(path) && seen.insert(name.clone()))
         .map(|(name, path)| format!("{name}\t{path}\n"))
         .collect();
-    write_atomic(&dir.join("roster.txt"), &text).map_err(|e| format!("no pude guardar el roster: {e}"))
+    // También en la carpeta de herdr: jig-send lee el roster de su `JIG_BRIDGE_DIR`.
+    for dir in run_dirs().iter().filter(|d| d.is_dir()) {
+        write_atomic(&dir.join("roster.txt"), &text).map_err(|e| format!("no pude guardar el roster: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Último estado guardado de una terminal de herdr: al reabrir Jig, el watcher no avisa de
+/// archivos que ya estaban. El front lo pide después de asociar la terminal a su proyecto.
+#[tauri::command]
+pub fn bridge_replay(pty: u32) -> Vec<BridgeMsg> {
+    let Some(dir) = herdr_run_dir() else { return Vec::new() };
+    let file = |sub: &str| dir.join(sub).join(format!("{pty}.json"));
+    let first_sub = fs::read_dir(dir.join("sub"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{pty}-"))));
+    // El evento al final: decide el estado (trabajando, terminó) con el resto ya cargado.
+    [Some(file("status")), Some(file("tool")), first_sub, Some(file("events"))]
+        .into_iter()
+        .flatten()
+        .filter(|p| p.is_file())
+        .filter_map(|p| read_msg(&p))
+        .collect()
 }
 
 #[derive(Default)]
@@ -504,6 +551,9 @@ pub fn claude_bridge_start(state: State<'_, BridgeState>, on_msg: Channel<Bridge
     )
     .map_err(|e| e.to_string())?;
     debouncer.watch(&dir, RecursiveMode::Recursive).map_err(|e| e.to_string())?;
+    if let Some(herdr) = herdr_run_dir().filter(|d| d.is_dir()) {
+        debouncer.watch(&herdr, RecursiveMode::Recursive).map_err(|e| e.to_string())?;
+    }
     *state.0.lock().map_err(|e| e.to_string())? = Some(debouncer);
     Ok(())
 }

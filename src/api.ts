@@ -239,6 +239,12 @@ export const duplicateBotFiles = (from: string, taken: string[]) =>
 export const botTemplateLogo = (name: string, slug: string) => invoke<void>("bot_template_logo", { name, slug });
 /** Quiénes pueden recibir pedidos de `jig-send`: [nombre, carpeta]. */
 export const bridgeRoster = (entries: Array<[string, string]>) => invoke<void>("bridge_roster", { entries });
+/** Corta todo lo que corre en herdr (sesión `jig`). Sin herdr instalado no hace nada. */
+export const herdrStopAll = () => invoke<void>("herdr_stop_all");
+/** Último estado guardado de una terminal de herdr (al reabrir Jig, para no esperar al próximo hook). */
+export const bridgeReplay = (pty: number) => invoke<import("./agent").BridgeMsg[]>("bridge_replay", { pty });
+/** Cierra en herdr las terminales cuyo key ya no está en `keep`; devuelve cuántas cerró. */
+export const herdrPrune = (keep: string[]) => invoke<number>("herdr_prune", { keep });
 export const botLogo = (name: string) =>
   invoke<{ mime: string; bytes: number[] } | null>("bot_logo", { name });
 export const getProfile = () => invoke<Profile>("get_profile");

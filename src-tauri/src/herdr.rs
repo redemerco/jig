@@ -1,0 +1,311 @@
+//! herdr como dueño de los procesos de las terminales: sobreviven a cerrar Jig.
+//!
+//! Cada terminal de Jig es un workspace de herdr (sesión propia `jig`) con la etiqueta
+//! `jig:<key>` (`key` = proyecto + split). Jig no guarda ids: los busca por etiqueta cada
+//! vez (los ids de panel son por servidor; si herdr se reinicia, los paneles murieron igual).
+//! Jig lo muestra adjuntándose con `herdr agent attach <panel>` dentro de su PTY.
+//!
+//! La CLI responde una línea JSON (o nada, en comandos como `pane run`); los errores vienen
+//! como `{"error":{code,message}}` por stdout o stderr, a veces con exit 0: se leen del JSON.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+/// Sesión con nombre: nunca la tuya por defecto (`herdr` a secas).
+const SESSION: &str = "jig";
+/// Prefijo de las etiquetas: un workspace sin él no es de Jig y no se toca.
+const LABEL_PREFIX: &str = "jig:";
+/// Ids de `JIG_PTY` para paneles de herdr: lejos de los de una ejecución (1, 2, 3…).
+const STABLE_ID_BASE: u32 = 1_000_000;
+const STABLE_ID_SPAN: u32 = 1_000_000_000;
+/// Cuánto esperar a que el servidor recién lanzado acepte comandos.
+const SERVER_START_TIMEOUT: Duration = Duration::from_secs(5);
+const SERVER_POLL: Duration = Duration::from_millis(100);
+
+/// Dónde puede estar herdr. Una app abierta desde Finder no hereda el PATH de tu shell.
+fn candidates(home: &Path) -> [PathBuf; 3] {
+    [
+        home.join(".local/bin/herdr"),
+        PathBuf::from("/opt/homebrew/bin/herdr"),
+        PathBuf::from("/usr/local/bin/herdr"),
+    ]
+}
+
+/// Ruta de herdr, o None si no está instalado (Jig usa la PTY directa de siempre).
+pub fn binary() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    candidates(&home).into_iter().find(|p| p.is_file())
+}
+
+/// `JIG_PTY` estable para un `key`: un Claude que sobrevive a Jig sigue escribiendo
+/// sus hooks con el mismo id, y Jig lo reconoce al volver a abrir. FNV-1a (estable
+/// entre versiones, a diferencia del hasher de std).
+pub fn stable_id(key: &str) -> u32 {
+    let mut hash: u32 = 0x811c_9dc5;
+    for byte in key.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    STABLE_ID_BASE + hash % STABLE_ID_SPAN
+}
+
+fn label_for(key: &str) -> String {
+    format!("{LABEL_PREFIX}{key}")
+}
+
+/// Corre `herdr --session jig <args>` y devuelve `result`, o el error de herdr como texto.
+fn cli(bin: &Path, args: &[&str]) -> Result<Value, String> {
+    let output = Command::new(bin)
+        .args(["--session", SESSION])
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("no pude correr herdr: {e}"))?;
+    // Las respuestas salen por stdout; algunos errores (ej. servidor apagado), por stderr.
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let has_json = stdout.lines().any(|l| l.trim_start().starts_with('{'));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let has_error_json = stderr.lines().any(|l| l.trim_start().starts_with('{'));
+    // Algunos comandos (report-agent, run) no imprimen nada cuando salen bien.
+    if !has_json && !has_error_json && output.status.success() {
+        return Ok(Value::Null);
+    }
+    parse_reply(if has_json { &stdout } else { &stderr })
+}
+
+/// Una respuesta de la CLI → `result`, o `código: mensaje` si herdr devolvió error.
+fn parse_reply(stdout: &str) -> Result<Value, String> {
+    let line = stdout.lines().find(|l| l.trim_start().starts_with('{')).ok_or("herdr no respondió")?;
+    let mut reply: Value = serde_json::from_str(line).map_err(|e| format!("respuesta de herdr ilegible: {e}"))?;
+    if let Some(error) = reply.get("error") {
+        let code = error["code"].as_str().unwrap_or("error");
+        let message = error["message"].as_str().unwrap_or("");
+        return Err(format!("{code}: {message}"));
+    }
+    Ok(reply["result"].take())
+}
+
+fn is_not_running(error: &str) -> bool {
+    error.starts_with("server_not_running")
+}
+
+/// Levanta el servidor de la sesión `jig` si no corre. Va en su propio grupo de procesos:
+/// cerrar Jig no le manda señales, y los paneles siguen vivos.
+pub fn ensure_server(bin: &Path) -> Result<(), String> {
+    match cli(bin, &["workspace", "list"]) {
+        Ok(_) => return Ok(()),
+        Err(e) if !is_not_running(&e) => return Err(e),
+        Err(_) => {}
+    }
+    use std::os::unix::process::CommandExt;
+    Command::new(bin)
+        .args(["--session", SESSION, "server"])
+        // Los paneles heredan el entorno del servidor: nada de la terminal o cuenta de Jig.
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("JIG_PTY")
+        .env_remove("JIG_BRIDGE_DIR")
+        // Sin SHELL (Jig abierto desde Finder) herdr abre /bin/sh: mismo shell que la PTY directa.
+        .env("SHELL", std::env::var("SHELL").unwrap_or_else(|_| crate::pty::FALLBACK_SHELL.to_string()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("no pude arrancar herdr: {e}"))?;
+    let deadline = Instant::now() + SERVER_START_TIMEOUT;
+    loop {
+        match cli(bin, &["workspace", "list"]) {
+            Ok(_) => return Ok(()),
+            Err(e) if !is_not_running(&e) || Instant::now() > deadline => {
+                return Err(format!("herdr no arrancó: {e}"));
+            }
+            Err(_) => std::thread::sleep(SERVER_POLL),
+        }
+    }
+}
+
+/// Panel de la terminal `key`, si sigue vivo.
+pub fn find_pane(bin: &Path, key: &str) -> Result<Option<String>, String> {
+    let workspaces = cli(bin, &["workspace", "list"])?;
+    let label = label_for(key);
+    let Some(workspace) = workspaces["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|w| w["label"].as_str() == Some(label.as_str()))
+        .and_then(|w| w["workspace_id"].as_str())
+    else {
+        return Ok(None);
+    };
+    let panes = cli(bin, &["pane", "list"])?;
+    Ok(first_pane_of(&panes, workspace))
+}
+
+fn first_pane_of(panes: &Value, workspace: &str) -> Option<String> {
+    panes["panes"]
+        .as_array()?
+        .iter()
+        .find(|p| p["workspace_id"].as_str() == Some(workspace))
+        .and_then(|p| p["pane_id"].as_str())
+        .map(str::to_string)
+}
+
+/// `agent attach` solo acepta agentes: se marca el panel ya, sin esperar a que herdr detecte
+/// a Claude (un split con shell solo nunca se detectaría). Estado `unknown`, no `idle`: un
+/// estado reportado pisa lo que herdr lee en pantalla, y con `unknown` herdr sigue usando su
+/// detección (trabajando, esperando), que es lo que muestran su TUI y la app del celular.
+pub fn mark_attachable(bin: &Path, pane: &str) -> Result<(), String> {
+    cli(bin, &["pane", "report-agent", pane, "--source", "jig", "--agent", "jig", "--state", "unknown"]).map(|_| ())
+}
+
+/// Crea la terminal `key` en `cwd` con `env` y corre `startup` (si hay) en su shell.
+/// Devuelve el id del panel.
+pub fn create_pane(
+    bin: &Path,
+    key: &str,
+    cwd: &Path,
+    env: &[(String, String)],
+    startup: Option<&str>,
+) -> Result<String, String> {
+    let cwd = cwd.to_str().ok_or("carpeta con caracteres inválidos")?;
+    let label = label_for(key);
+    let env_args: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    let mut args = vec!["workspace", "create", "--cwd", cwd, "--label", label.as_str(), "--no-focus"];
+    for pair in &env_args {
+        args.extend(["--env", pair.as_str()]);
+    }
+    let created = cli(bin, &args)?;
+    let pane = created["root_pane"]["pane_id"].as_str().ok_or("herdr no devolvió el panel")?.to_string();
+    mark_attachable(bin, &pane)?;
+    if let Some(command) = startup {
+        cli(bin, &["pane", "run", &pane, command])?;
+    }
+    Ok(pane)
+}
+
+/// Lo que corre la PTY de Jig para mostrar el panel.
+pub fn attach_args(pane: &str) -> Vec<String> {
+    ["--session", SESSION, "agent", "attach", pane].map(str::to_string).to_vec()
+}
+
+/// Cierra el panel (y con él su proceso). Si ya no existe, no es error.
+pub fn close_pane(bin: &Path, pane: &str) -> Result<(), String> {
+    match cli(bin, &["pane", "close", pane]) {
+        Err(e) if !e.starts_with("pane_not_found") => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// Nombre del proceso en primer plano del panel (ej. `claude`, `zsh`).
+pub fn foreground(bin: &Path, pane: &str) -> Result<Option<String>, String> {
+    let info = cli(bin, &["pane", "process-info", "--pane", pane])?;
+    Ok(info["process_info"]["foreground_processes"][0]["name"].as_str().map(str::to_string))
+}
+
+/// Etiquetas (`key`) de todas las terminales de Jig vivas en herdr.
+pub fn keys(bin: &Path) -> Result<Vec<String>, String> {
+    let workspaces = cli(bin, &["workspace", "list"])?;
+    Ok(workspaces["workspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w["label"].as_str()?.strip_prefix(LABEL_PREFIX).map(str::to_string))
+        .collect())
+}
+
+/// «Detener todos los agentes»: para el servidor de la sesión `jig` (y todo lo que corre ahí).
+pub fn stop_all(bin: &Path) -> Result<(), String> {
+    let output = Command::new(bin)
+        .args(["session", "stop", SESSION])
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("no pude correr herdr: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
+    }
+}
+
+/// «Detener todos los agentes» (menú): corta todo lo que corre en herdr.
+#[tauri::command]
+pub async fn herdr_stop_all() -> Result<(), String> {
+    let Some(bin) = binary() else { return Ok(()) };
+    crate::git::blocking(move || stop_all(&bin)).await
+}
+
+/// Cierra las terminales de herdr cuyo `key` ya no existe en Jig (split cerrado o proyecto
+/// quitado con Jig cerrado). Devuelve cuántas cerró.
+#[tauri::command]
+pub async fn herdr_prune(keep: Vec<String>) -> Result<usize, String> {
+    let Some(bin) = binary() else { return Ok(0) };
+    crate::git::blocking(move || {
+        let mut closed = 0;
+        for key in keys(&bin)?.into_iter().filter(|k| !keep.contains(k)) {
+            if let Some(pane) = find_pane(&bin, &key)? {
+                close_pane(&bin, &pane)?;
+                crate::claude_bridge::forget_herdr(stable_id(&key));
+                closed += 1;
+            }
+        }
+        Ok(closed)
+    })
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stable_ids_are_deterministic_and_out_of_the_session_range() {
+        assert_eq!(stable_id("Atlas/main"), stable_id("Atlas/main"));
+        assert_ne!(stable_id("Atlas/main"), stable_id("Atlas/split-1"));
+        assert!(stable_id("x") >= STABLE_ID_BASE);
+    }
+
+    #[test]
+    fn replies_and_errors_are_read_from_the_json() {
+        let ok = r#"{"id":"cli:pane:close","result":{"type":"ok"}}"#;
+        assert_eq!(parse_reply(ok).unwrap()["type"], "ok");
+        let missing = r#"{"error":{"code":"pane_not_found","message":"pane w9:p9 not found"},"id":"cli:pane:get"}"#;
+        assert_eq!(parse_reply(missing).unwrap_err(), "pane_not_found: pane w9:p9 not found");
+        assert!(parse_reply("").is_err());
+    }
+
+    #[test]
+    fn panes_are_found_by_workspace() {
+        let panes: Value = serde_json::from_str(
+            r#"{"panes":[{"pane_id":"w1:p1","workspace_id":"w1"},{"pane_id":"w2:p1","workspace_id":"w2"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(first_pane_of(&panes, "w2").as_deref(), Some("w2:p1"));
+        assert_eq!(first_pane_of(&panes, "w3"), None);
+    }
+
+    /// Contra un herdr real (sesión `jig`): `cargo test -- --ignored herdr_roundtrip`.
+    #[test]
+    #[ignore]
+    fn herdr_roundtrip() {
+        let bin = binary().expect("herdr instalado");
+        // La sesión `jig` es la de verdad: si ya corre (Jig abierto), no se toca.
+        if cli(&bin, &["workspace", "list"]).is_ok() {
+            eprintln!("herdr_roundtrip: la sesión jig está en uso; cerrá Jig y `herdr session stop jig` para correrlo");
+            return;
+        }
+        ensure_server(&bin).unwrap();
+        let key = format!("test/{}", std::process::id());
+        let env = [("JIG_PTY".to_string(), stable_id(&key).to_string())];
+        let pane = create_pane(&bin, &key, &std::env::temp_dir(), &env, Some("sleep 30")).unwrap();
+        assert_eq!(find_pane(&bin, &key).unwrap().as_deref(), Some(pane.as_str()));
+        assert!(keys(&bin).unwrap().contains(&key));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(foreground(&bin, &pane).unwrap().as_deref(), Some("sleep"));
+        close_pane(&bin, &pane).unwrap();
+        assert_eq!(find_pane(&bin, &key).unwrap(), None);
+        close_pane(&bin, &pane).unwrap(); // ya cerrado: no es error
+    }
+}
